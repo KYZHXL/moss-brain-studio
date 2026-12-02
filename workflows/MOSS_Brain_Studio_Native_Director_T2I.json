@@ -1,0 +1,130 @@
+{
+  "id": "b1a9f240-1202-4a90-8100-mossbrain002",
+  "revision": 0,
+  "last_node_id": 10,
+  "last_link_id": 11,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "UNETLoader",
+      "pos": [40, 80],
+      "size": [340, 82],
+      "outputs": [{"name": "MODEL", "type": "MODEL", "links": [1]}],
+      "widgets_values": ["moss_image_sft.safetensors", "default"]
+    },
+    {
+      "id": 2,
+      "type": "CLIPLoader",
+      "pos": [40, 200],
+      "size": [340, 106],
+      "outputs": [{"name": "CLIP", "type": "CLIP", "links": [2, 3]}],
+      "widgets_values": ["qwen3.5_9b.safetensors", "moss_image", "default"]
+    },
+    {
+      "id": 3,
+      "type": "VAELoader",
+      "pos": [40, 340],
+      "size": [340, 60],
+      "outputs": [{"name": "VAE", "type": "VAE", "links": [8]}],
+      "widgets_values": ["flux2-vae.safetensors"]
+    },
+    {
+      "id": 5,
+      "type": "MOSSBrainDirector",
+      "pos": [40, 440],
+      "size": [420, 260],
+      "outputs": [
+        {"name": "render_prompt", "type": "STRING", "links": [6]},
+        {"name": "scene_state_v1_json", "type": "STRING", "links": []},
+        {"name": "scene_spec_json", "type": "STRING", "links": []}
+      ],
+      "widgets_values": [
+        "雪夜古风庭院，一名银发红瞳少女身穿深蓝绣金汉服，手持暖黄纸灯笼站在绽放的红梅树下回眸微笑。",
+        "director_shot_01",
+        "local",
+        "Qwen/Qwen3.5-9B",
+        "",
+        "none",
+        "",
+        "",
+        "python3",
+        "~/moss-brain-studio-runs"
+      ]
+    },
+    {
+      "id": 6,
+      "type": "CLIPTextEncode",
+      "pos": [520, 220],
+      "size": [360, 140],
+      "inputs": [
+        {"name": "clip", "type": "CLIP", "link": 2},
+        {"name": "text", "type": "STRING", "link": 6}
+      ],
+      "outputs": [{"name": "CONDITIONING", "type": "CONDITIONING", "links": [7]}],
+      "widgets_values": [""]
+    },
+    {
+      "id": 7,
+      "type": "CLIPTextEncode",
+      "pos": [520, 400],
+      "size": [360, 110],
+      "inputs": [{"name": "clip", "type": "CLIP", "link": 3}],
+      "outputs": [{"name": "CONDITIONING", "type": "CONDITIONING", "links": [9]}],
+      "widgets_values": [""]
+    },
+    {
+      "id": 8,
+      "type": "EmptySD3LatentImage",
+      "pos": [520, 550],
+      "size": [300, 106],
+      "outputs": [{"name": "LATENT", "type": "LATENT", "links": [10]}],
+      "widgets_values": [832, 1216, 1]
+    },
+    {
+      "id": 9,
+      "type": "KSampler",
+      "pos": [940, 140],
+      "size": [320, 480],
+      "inputs": [
+        {"name": "model", "type": "MODEL", "link": 1},
+        {"name": "positive", "type": "CONDITIONING", "link": 7},
+        {"name": "negative", "type": "CONDITIONING", "link": 9},
+        {"name": "latent_image", "type": "LATENT", "link": 10}
+      ],
+      "outputs": [{"name": "LATENT", "type": "LATENT", "links": [11]}],
+      "widgets_values": [1234, "fixed", 32, 4.0, "euler", "simple", 1.0]
+    },
+    {
+      "id": 10,
+      "type": "VAEDecode",
+      "pos": [1310, 140],
+      "size": [140, 46],
+      "inputs": [
+        {"name": "samples", "type": "LATENT", "link": 11},
+        {"name": "vae", "type": "VAE", "link": 8}
+      ],
+      "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [12]}]
+    },
+    {
+      "id": 11,
+      "type": "SaveImage",
+      "pos": [1500, 140],
+      "size": [320, 380],
+      "inputs": [{"name": "images", "type": "IMAGE", "link": 12}],
+      "widgets_values": ["MOSS_Brain_Studio/Native_Director_T2I"]
+    }
+  ],
+  "links": [
+    [1, 1, 0, 9, 0, "MODEL"],
+    [2, 2, 0, 6, 0, "CLIP"],
+    [3, 2, 0, 7, 0, "CLIP"],
+    [6, 5, 0, 6, 1, "STRING"],
+    [7, 6, 0, 9, 1, "CONDITIONING"],
+    [8, 3, 0, 10, 1, "VAE"],
+    [9, 7, 0, 9, 2, "CONDITIONING"],
+    [10, 8, 0, 9, 3, "LATENT"],
+    [11, 9, 0, 10, 0, "LATENT"],
+    [12, 10, 0, 11, 0, "IMAGE"]
+  ],
+  "version": 0.4
+}

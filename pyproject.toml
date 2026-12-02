@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moss-brain-studio"
+version = "0.1.0"
+description = "Closed-loop Visual Brain (Qwen3.5-9B + Constrained Decoding + Decoupled Grounding) & Pre-Layer-0 4D-RoPE Keep-Head Paintbrush for MOSS-Image & ComfyUI"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.3.0",
+    "numpy>=1.24.0",
+    "pillow>=10.0.0",
+    "safetensors>=0.4.0",
+    "transformers>=4.51.0",
+    "diffusers>=0.32.0",
+    "peft>=0.13.0",
+    "accelerate>=0.34.0",
+    "onnxruntime>=1.18.0",
+    "huggingface-hub>=0.25.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+moss-brain = "moss_brain.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["moss_brain*"]

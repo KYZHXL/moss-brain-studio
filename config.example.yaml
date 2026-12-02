@@ -1,0 +1,35 @@
+# MOSS Brain Studio Configuration Template
+# Copy to `config.local.yaml` (gitignored) and fill in your local paths.
+#
+# Execution mode:
+#   - "local"      : Single-machine GPU (default). Runs Brain -> frees VRAM -> renders Paintbrush.
+#   - "remote_ssh" : Optional dual-machine offload (runs Visual Brain on a second machine over SSH).
+mode: local
+
+# Local model paths (or Hugging Face repo IDs where supported)
+qwen_model_dir: "Qwen/Qwen3.5-9B"
+director_lora_dir: "./models/director_dpo_v2_2"
+moss_image_dir: "./models/MOSS-Image-SFT"
+e1_edit_lora_path: "./models/E1_chinoll_Moss_Image_Edit.safetensors"
+# Leave empty to auto-download Apache-2.0 `isnetis.onnx` from `skytnt/anime-seg` on first use:
+isnet_onnx_path: ""
+
+# Set true if running fully offline with locally downloaded models
+local_files_only: false
+device: "cuda"
+# Single-GPU quantization for Qwen3.5-9B Visual Brain:
+#   - "none" : BF16 (~18.5 GiB VRAM; auto-offloads to CPU on <22 GiB GPUs)
+#   - "8bit" : INT8 (~10.5 GiB VRAM, requires bitsandbytes)
+#   - "4bit" : NF4  (~6.5 GiB VRAM, recommended for 12-16 GiB single GPUs; requires bitsandbytes)
+brain_quant: "none"
+vram_headroom_gib: 2.0
+
+# --- Optional: Remote SSH Brain Offload (used ONLY when mode: remote_ssh) ---
+ssh_host: ""              # e.g. "user@192.168.x.x"
+ssh_key: ""               # e.g. "~/.ssh/id_ed25519"
+remote_python: "python3"
+remote_work_dir: "~/moss-brain-studio-runs"
+remote_qwen_model_dir: ""
+remote_director_lora_dir: ""
+remote_moss_image_dir: ""
+remote_isnet_onnx_path: ""

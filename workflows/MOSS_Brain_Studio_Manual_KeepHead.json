@@ -1,0 +1,164 @@
+{
+  "id": "b1a9f240-1202-4a90-8100-mossbrain000",
+  "revision": 0,
+  "last_node_id": 12,
+  "last_link_id": 16,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "UNETLoader",
+      "pos": [40, 80],
+      "size": [340, 82],
+      "outputs": [{"name": "MODEL", "type": "MODEL", "links": [1]}],
+      "widgets_values": ["moss_image_sft.safetensors", "default"]
+    },
+    {
+      "id": 2,
+      "type": "CLIPLoader",
+      "pos": [40, 200],
+      "size": [340, 106],
+      "outputs": [{"name": "CLIP", "type": "CLIP", "links": [2]}],
+      "widgets_values": ["qwen3.5_9b.safetensors", "moss_image", "default"]
+    },
+    {
+      "id": 3,
+      "type": "VAELoader",
+      "pos": [40, 340],
+      "size": [340, 60],
+      "outputs": [{"name": "VAE", "type": "VAE", "links": [3, 4, 14]}],
+      "widgets_values": ["flux2-vae.safetensors"]
+    },
+    {
+      "id": 4,
+      "type": "LoraLoader",
+      "pos": [430, 80],
+      "size": [340, 126],
+      "inputs": [
+        {"name": "model", "type": "MODEL", "link": 1},
+        {"name": "clip", "type": "CLIP", "link": 2}
+      ],
+      "outputs": [
+        {"name": "MODEL", "type": "MODEL", "links": [5]},
+        {"name": "CLIP", "type": "CLIP", "links": [6, 7]}
+      ],
+      "widgets_values": ["E1_chinoll_Moss_Image_Edit.safetensors", 1.0, 1.0]
+    },
+    {
+      "id": 5,
+      "type": "LoadImage",
+      "pos": [40, 440],
+      "size": [340, 330],
+      "outputs": [
+        {"name": "IMAGE", "type": "IMAGE", "links": [8, 9]},
+        {"name": "MASK", "type": "MASK", "links": [10]}
+      ],
+      "widgets_values": ["example.png", "image"]
+    },
+    {
+      "id": 6,
+      "type": "MOSSBrainRefTokenDropPatch",
+      "pos": [430, 260],
+      "size": [360, 140],
+      "inputs": [
+        {"name": "model", "type": "MODEL", "link": 5},
+        {"name": "ref_drop_mask", "type": "MASK", "link": 10}
+      ],
+      "outputs": [
+        {"name": "MODEL", "type": "MODEL", "links": [11]},
+        {"name": "patch_info", "type": "STRING", "links": []}
+      ],
+      "widgets_values": [true, true, 0.5]
+    },
+    {
+      "id": 7,
+      "type": "TextEncodeMOSSImageEdit",
+      "pos": [840, 220],
+      "size": [400, 180],
+      "inputs": [
+        {"name": "clip", "type": "CLIP", "link": 6},
+        {"name": "vae", "type": "VAE", "link": 3},
+        {"name": "images.image_1", "type": "IMAGE", "link": 8}
+      ],
+      "outputs": [{"name": "CONDITIONING", "type": "CONDITIONING", "links": [12]}],
+      "widgets_values": [
+        "Brand-new medium shot of the same character seated by a sunlit wooden cafe window, wearing a cream chunky knit sweater, holding a warm ceramic teacup with both hands, books resting on the table, soft afternoon sunlight, clean anime illustration style.",
+        "Moss-Image-Edit",
+        1.0
+      ]
+    },
+    {
+      "id": 8,
+      "type": "TextEncodeMOSSImageEdit",
+      "pos": [840, 440],
+      "size": [400, 150],
+      "inputs": [
+        {"name": "clip", "type": "CLIP", "link": 7},
+        {"name": "vae", "type": "VAE", "link": 4},
+        {"name": "images.image_1", "type": "IMAGE", "link": 9}
+      ],
+      "outputs": [{"name": "CONDITIONING", "type": "CONDITIONING", "links": [13]}],
+      "widgets_values": ["", "Moss-Image-Edit", 1.0]
+    },
+    {
+      "id": 9,
+      "type": "EmptySD3LatentImage",
+      "pos": [840, 630],
+      "size": [300, 106],
+      "outputs": [{"name": "LATENT", "type": "LATENT", "links": [15]}],
+      "widgets_values": [832, 1216, 1]
+    },
+    {
+      "id": 10,
+      "type": "KSampler",
+      "pos": [1300, 140],
+      "size": [320, 480],
+      "inputs": [
+        {"name": "model", "type": "MODEL", "link": 11},
+        {"name": "positive", "type": "CONDITIONING", "link": 12},
+        {"name": "negative", "type": "CONDITIONING", "link": 13},
+        {"name": "latent_image", "type": "LATENT", "link": 15}
+      ],
+      "outputs": [{"name": "LATENT", "type": "LATENT", "links": [16]}],
+      "widgets_values": [1234, "fixed", 40, 4.0, "euler", "simple", 1.0]
+    },
+    {
+      "id": 11,
+      "type": "VAEDecode",
+      "pos": [1670, 140],
+      "size": [140, 46],
+      "inputs": [
+        {"name": "samples", "type": "LATENT", "link": 16},
+        {"name": "vae", "type": "VAE", "link": 14}
+      ],
+      "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [17]}]
+    },
+    {
+      "id": 12,
+      "type": "SaveImage",
+      "pos": [1860, 140],
+      "size": [320, 380],
+      "inputs": [{"name": "images", "type": "IMAGE", "link": 17}],
+      "widgets_values": ["MOSS_Brain_Studio/Manual_KeepHead"]
+    }
+  ],
+  "links": [
+    [1, 1, 0, 4, 0, "MODEL"],
+    [2, 2, 0, 4, 1, "CLIP"],
+    [3, 3, 0, 7, 1, "VAE"],
+    [4, 3, 0, 8, 1, "VAE"],
+    [5, 4, 0, 6, 0, "MODEL"],
+    [6, 4, 1, 7, 0, "CLIP"],
+    [7, 4, 1, 8, 0, "CLIP"],
+    [8, 5, 0, 7, 2, "IMAGE"],
+    [9, 5, 0, 8, 2, "IMAGE"],
+    [10, 5, 1, 6, 1, "MASK"],
+    [11, 6, 0, 10, 0, "MODEL"],
+    [12, 7, 0, 10, 1, "CONDITIONING"],
+    [13, 8, 0, 10, 2, "CONDITIONING"],
+    [14, 3, 0, 11, 1, "VAE"],
+    [15, 9, 0, 10, 3, "LATENT"],
+    [16, 10, 0, 11, 0, "LATENT"],
+    [17, 11, 0, 12, 0, "IMAGE"]
+  ],
+  "version": 0.4
+}

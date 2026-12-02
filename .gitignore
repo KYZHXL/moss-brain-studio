@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+.venv/
+venv/
+
+# Local secrets & user configs
+.env
+.env.*
+!.env.example
+config.local.yaml
+config.yaml
+*.pem
+*.key
+id_ed25519*
+id_rsa*
+
+# Model weights, caches, and runtime outputs (never commit binaries to git)
+*.safetensors
+*.onnx
+*.pt
+*.pth
+*.bin
+*.gguf
+*.ckpt
+*.npy
+sessions/
+remote_turns/
+outputs/
+sync_receipt.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
