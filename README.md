@@ -1,4 +1,4 @@
-# MOSS Brain Studio (v0.1.0)
+# MOSS Brain Studio (v0.1.1)
 
 **Visual Brain + MOSS-Image Paintbrush & Native ComfyUI Integration** — a closed-loop anime image generation, local editing, and multi-shot character continuity workstation built around **Qwen3.5-9B** (constrained grammar decoding + decoupled visual grounding), **CPU ISNet anime matting**, and **MOSS-Image-SFT** with **Pre-Layer-0 4D-RoPE Reference Token Drop (`Keep-Head`)**.
 
@@ -124,11 +124,16 @@ Restart ComfyUI after copying `comfyui_custom_nodes/moss_brain_studio`, then ope
 
 MOSS Brain Studio runs out of the box on a **single GPU** (`mode: local`, zero SSH required). Each pipeline stage (Visual Brain → MOSS text encoder → MOSS Paintbrush) automatically releases GPU VRAM before loading the next stage, so peak VRAM equals `max(Brain, Paintbrush)` rather than their sum:
 
-| Hardware Tier | Recommended Mode | Visual Brain (`Qwen3.5-9B`) | ComfyUI Native `Keep-Head` & `ISNet` | Notes |
+| Hardware Tier | Recommended Mode | Visual Brain (`Qwen3.5-9B`) | MOSS Paintbrush (`5.1B` DiT + Flux2 VAE) | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **12–16 GB Single GPU** (e.g. RTX 4060 Ti 16G / 4070 Ti Super / 4080 / 4090 Laptop 16G) | `mode: local` + `brain_quant: 4bit` | ~6.5 GiB VRAM (`bitsandbytes` NF4) or auto GPU+CPU offload (`none`) | **Native 0 extra VRAM** (ISNet runs on CPU in ~0.2–0.6s) | Works out of the box; ComfyUI Manual Keep-Head needs no LLM at all |
-| **24 GB+ Single GPU** (e.g. RTX 3090 / 4090 / 5090 / Strix Halo Unified GPU) | `mode: local` + `brain_quant: none` | Full BF16 on GPU (`~18.5 GiB` peak) | Full BF16 native (`~18.1 GiB` peak) | Verified end-to-end 3-turn closed loop (`init-t2i` → `Keep-Head` → `bg_replace`) on a single GPU |
+| **8 GB Single GPU** *(New in v0.1.1 — RTX 4060 / 3070 / 3060 Ti / 4060 Laptop)* | `mode: local` + `paintbrush_offload: auto` (`brain_quant: auto` or `4bit`) | Hybrid GPU+CPU spill (`<=5.2 GiB` GPU cap + CPU RAM; never forces full-GPU 4bit load) | **Double-buffered layer streaming** (`8 GPU + 34 CPU` layers + VAE offload/tiling + CPU ref-KV spill; **`5.26 GiB` alloc / `7.24 GiB` reserved** at `832×1216`, or `sequential` mode at **`3.58 GiB` alloc / `5.55 GiB` reserved**) | Auto-activates on `<=10 GiB` GPUs (or set `--vram-limit-gib 8.0` / `MOSS_BRAIN_VRAM_LIMIT_GIB=8`). Recommend `>=24–32 GB` system RAM |
+| **12–16 GB Single GPU** (e.g. RTX 4060 Ti 16G / 4070 Ti Super / 4080 / 4090 Laptop 16G) | `mode: local` + `brain_quant: 4bit` | ~6.5 GiB VRAM (`bitsandbytes` NF4) or auto GPU+CPU offload (`none`) | Full GPU on 16 GB (`12.4 GiB` alloc) / balanced streaming on 12 GB; ComfyUI Native `Keep-Head` uses 0 extra VRAM | Works out of the box; ComfyUI Manual Keep-Head needs no LLM at all |
+| **24 GB+ Single GPU** (e.g. RTX 3090 / 4090 / 5090 / Strix Halo Unified GPU) | `mode: local` + `brain_quant: none` | Full BF16 on GPU (`~18.5 GiB` peak) | Full BF16 resident (`~12.5 GiB` alloc, `~18.1 GiB` ComfyUI peak) | Verified end-to-end 3-turn closed loop (`init-t2i` → `Keep-Head` → `bg_replace`) on a single GPU |
 | **Dual-Machine LAN** *(optional)* | `mode: remote_ssh` | Offloaded to second Linux/CUDA/ROCm host (0 local VRAM) | Runs locally on primary ComfyUI GPU | Optional advanced setup for zero local VRAM switching |
+
+> **8 GB GPU Quick Tips**:
+> - Standalone CLI auto-detects 8 GB GPUs (`paintbrush_offload: auto`), or you can enforce/test the 8 GB ceiling explicitly with `--vram-limit-gib 8.0` (and `--paintbrush-offload sequential` for `~3.6 GiB` ultra-low VRAM).
+> - In ComfyUI, start ComfyUI with `--lowvram` and use the new optional `vram_limit_gib` widget (e.g. `8.0`) on `MOSSBrainDirector`, `MOSSBrainEditPlanner`, and `MOSSBrainStudioBridge` (plus FP8/GGUF MOSS weights if desired); `MOSSBrainRefTokenDropPatch` (`Keep-Head`) already shrinks reference KV cache by ~85% with zero extra VRAM.
 
 ---
 

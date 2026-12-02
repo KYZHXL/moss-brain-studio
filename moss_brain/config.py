@@ -8,7 +8,8 @@ from typing import Literal
 
 
 BackendMode = Literal["local", "remote_ssh"]
-QuantMode = Literal["none", "8bit", "4bit"]
+QuantMode = Literal["auto", "none", "8bit", "4bit"]
+OffloadMode = Literal["auto", "none", "balanced", "sequential"]
 
 
 @dataclass
@@ -27,11 +28,13 @@ class StudioConfig:
     e1_edit_lora_path: str = ""
     isnet_onnx_path: str = ""
 
-    # Runtime toggles (single-GPU friendly)
+    # Runtime toggles (single-GPU & 8 GiB VRAM friendly)
     local_files_only: bool = False
     device: str = "cuda"
     brain_quant: QuantMode = "none"
     vram_headroom_gib: float = 2.0
+    vram_limit_gib: float = 0.0
+    paintbrush_offload: OffloadMode = "auto"
 
     # Optional remote SSH Brain offload (used ONLY when mode == "remote_ssh")
     ssh_host: str = ""
@@ -75,8 +78,13 @@ class StudioConfig:
         local_only_raw = _get("local_files_only", "MOSS_BRAIN_LOCAL_FILES_ONLY", False)
         local_only = str(local_only_raw).strip().lower() in ("1", "true", "yes", "on")
         raw_quant = str(_get("brain_quant", "MOSS_BRAIN_QUANT", "none")).strip().lower()
-        brain_quant: QuantMode = raw_quant if raw_quant in ("none", "8bit", "4bit") else "none"  # type: ignore[assignment]
+        brain_quant: QuantMode = raw_quant if raw_quant in ("auto", "none", "8bit", "4bit") else "none"  # type: ignore[assignment]
         headroom = float(_get("vram_headroom_gib", "MOSS_BRAIN_VRAM_HEADROOM_GIB", 2.0))
+        vram_limit = float(_get("vram_limit_gib", "MOSS_BRAIN_VRAM_LIMIT_GIB", 0.0))
+        raw_offload = str(_get("paintbrush_offload", "MOSS_BRAIN_PAINTBRUSH_OFFLOAD", "auto")).strip().lower()
+        paintbrush_offload: OffloadMode = (
+            raw_offload if raw_offload in ("auto", "none", "balanced", "sequential") else "auto"
+        )  # type: ignore[assignment]
 
         return cls(
             mode=mode,
@@ -89,6 +97,8 @@ class StudioConfig:
             device=str(_get("device", "MOSS_BRAIN_DEVICE", "cuda")),
             brain_quant=brain_quant,
             vram_headroom_gib=headroom,
+            vram_limit_gib=vram_limit,
+            paintbrush_offload=paintbrush_offload,
             ssh_host=str(_get("ssh_host", "MOSS_BRAIN_SSH_HOST", "")),
             ssh_key=str(_get("ssh_key", "MOSS_BRAIN_SSH_KEY", "")),
             remote_python=str(_get("remote_python", "MOSS_BRAIN_REMOTE_PYTHON", "python3")),

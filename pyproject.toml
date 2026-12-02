@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "moss-brain-studio"
-version = "0.1.0"
+version = "0.1.1"
 description = "Closed-loop Visual Brain (Qwen3.5-9B + Constrained Decoding + Decoupled Grounding) & Pre-Layer-0 4D-RoPE Keep-Head Paintbrush for MOSS-Image & ComfyUI"
 readme = "README.md"
 license = { file = "LICENSE" }

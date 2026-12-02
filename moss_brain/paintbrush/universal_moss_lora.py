@@ -339,13 +339,14 @@ def apply_moss_lora_stack(
             for start in range(0, out_rows, tile_rows):
                 end = min(out_rows, start + tile_rows)
                 part = weight[start:end]
-                acc = part.float()
+                acc = part.to(device=device, dtype=torch.float32)
                 for scale, a, b in factors:
                     acc.addmm_(b[start:end], a, alpha=scale)
-                part.copy_(acc)
+                part.copy_(acc.to(device=part.device, dtype=part.dtype))
     finally:
         handles.clear()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     receipt = []
     for lp, strength, insp, _ in parsed_stack:

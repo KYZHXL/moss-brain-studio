@@ -134,6 +134,8 @@ def _build_renderer(cfg: StudioConfig) -> MOSSCanonicalEditRenderer:
         e1_lora_path=cfg.e1_edit_lora_path or None,
         device=cfg.device,
         local_files_only=cfg.local_files_only,
+        offload_mode=cfg.paintbrush_offload,
+        vram_limit_gib=cfg.vram_limit_gib,
     )
 
 
@@ -160,8 +162,8 @@ def render_t2i(
     lora_receipt = renderer.apply_lora_stack(list(extra_loras or []), tag="T2I_CUSTOM" if extra_loras else "B0")
 
     pos_c, neg_c = load_cond(cond_path)
-    pos = pos_c["embeds"].to(renderer.device, dtype=torch.bfloat16)
-    neg = neg_c["embeds"].to(renderer.device, dtype=torch.bfloat16)
+    pos = renderer._context(pos_c)
+    neg = renderer._context(neg_c)
 
     gh, gw = height // 16, width // 16
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
@@ -170,27 +172,45 @@ def render_t2i(
     renderer.scheduler.set_timesteps(steps, device=renderer.device)
     renderer.scheduler.set_begin_index(0)
 
+    if renderer.device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(renderer.device)
+
     t0 = time.monotonic()
     print(
         f"[PAINT-T2I] START {width}x{height} steps={steps} cfg={cfg_scale} seed={seed} "
+        f"offload={renderer.offload_plan.resolved_mode}({renderer._n_gpu_layers}/42gpu) "
         f"loras={[p.name for p, _ in (extra_loras or [])]} at {datetime.now().strftime('%H:%M:%S')}",
         flush=True,
     )
     with torch.inference_mode():
+        prep_p = renderer.prepare_text(latent, pos, fmt="t2i")
+        prep_n = renderer.prepare_text(latent, neg, fmt="t2i") if cfg_scale != 1.0 else None
         for t in renderer.scheduler.timesteps:
             ts = t.expand(1)
-            v_pos = renderer.model(latent.to(torch.bfloat16), ts, pos).sample.float()
+            v_pos = renderer.predict(latent.to(torch.bfloat16), ts, pos, cache=None, prepared=prep_p).float()
             if cfg_scale != 1.0:
-                v_neg = renderer.model(latent.to(torch.bfloat16), ts, neg).sample.float()
+                v_neg = renderer.predict(latent.to(torch.bfloat16), ts, neg, cache=None, prepared=prep_n).float()
                 v = v_neg + cfg_scale * (v_pos - v_neg)
             else:
                 v = v_pos
             latent = renderer.scheduler.step(v, t, latent, return_dict=False)[0]
+        del prep_p, prep_n
         img = renderer.decode_image(latent)
 
     save_stripped_png(img, out_png)
     dt = round(time.monotonic() - t0, 2)
-    print(f"[PAINT-T2I] DONE ({dt}s) -> {out_png}", flush=True)
+    peak_alloc = (
+        round(torch.cuda.max_memory_allocated(renderer.device) / (1 << 30), 3)
+        if renderer.device.type == "cuda"
+        else 0.0
+    )
+    peak_res = (
+        round(torch.cuda.max_memory_reserved(renderer.device) / (1 << 30), 3)
+        if renderer.device.type == "cuda"
+        else 0.0
+    )
+    offload_info = renderer._offload_receipt()
+    print(f"[PAINT-T2I] DONE ({dt}s, peak={peak_alloc:.2f}GiB alloc/{peak_res:.2f}GiB res) -> {out_png}", flush=True)
     if own_renderer:
         del renderer
         gc.collect()
@@ -203,6 +223,9 @@ def render_t2i(
         "steps": steps,
         "cfg": cfg_scale,
         "seed": seed,
+        "peak_allocated_gib": peak_alloc,
+        "peak_reserved_gib": peak_res,
+        "offload": offload_info,
         "image_sha256": sha256_file(out_png),
         "lora_stack": lora_receipt,
     }

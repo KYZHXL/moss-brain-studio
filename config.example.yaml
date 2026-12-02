@@ -18,11 +18,20 @@ isnet_onnx_path: ""
 local_files_only: false
 device: "cuda"
 # Single-GPU quantization for Qwen3.5-9B Visual Brain:
-#   - "none" : BF16 (~18.5 GiB VRAM; auto-offloads to CPU on <22 GiB GPUs)
-#   - "8bit" : INT8 (~10.5 GiB VRAM, requires bitsandbytes)
-#   - "4bit" : NF4  (~6.5 GiB VRAM, recommended for 12-16 GiB single GPUs; requires bitsandbytes)
+#   - "auto" : Uses 4bit on <22 GiB GPUs when bitsandbytes is installed, else BF16 auto-offload
+#   - "none" : BF16 (~18.5 GiB VRAM; auto-offloads to CPU on <22 GiB GPUs, <=5.2 GiB GPU cap on 8 GiB cards)
+#   - "8bit" : INT8 (~10.5 GiB VRAM; hybrid GPU+CPU offload on <=10 GiB GPUs, requires bitsandbytes)
+#   - "4bit" : NF4  (~6.5 GiB VRAM on 12-16 GiB GPUs; hybrid GPU+CPU offload on 8 GiB GPUs, requires bitsandbytes)
 brain_quant: "none"
 vram_headroom_gib: 2.0
+# Optional hard VRAM ceiling in GiB (0 = auto-detect GPU; set 8.0 to force strict 8 GiB low-VRAM mode):
+vram_limit_gib: 0.0
+# MOSS-Image Paintbrush offload mode:
+#   - "auto"       : Full GPU on >=14 GiB; hybrid GPU+CPU layer streaming + VAE offload/tiling on <=12 GiB / 8 GiB GPUs
+#   - "none"       : Full GPU resident (~12.5 GiB VRAM)
+#   - "balanced"   : Hybrid GPU-resident prefix + double-buffered CPU-streamed suffix (~5.0-6.2 GiB peak on 8 GiB)
+#   - "sequential" : 0 GPU-pinned layers + tiled VAE offload (~2.5-3.2 GiB peak, works on 6-8 GiB GPUs)
+paintbrush_offload: "auto"
 
 # --- Optional: Remote SSH Brain Offload (used ONLY when mode: remote_ssh) ---
 ssh_host: ""              # e.g. "user@192.168.x.x"

@@ -9,6 +9,8 @@ Implements:
 """
 from __future__ import annotations
 
+import copy
+import gc
 import importlib.util
 import json
 import sys
@@ -23,6 +25,7 @@ from safetensors import safe_open
 
 from moss_brain.contracts.scene_schema import Capabilities, RenderRequest
 from moss_brain.paintbrush.universal_moss_lora import apply_moss_lora_stack
+from moss_brain.vram import PaintbrushOffloadPlan, compute_paintbrush_offload_plan, configure_vram_limit
 
 GIB = 1 << 30
 E1_FORMAT = "index_timestep_zero_text_start"
@@ -145,7 +148,8 @@ def _phases(ids: torch.Tensor, model, dtype) -> torch.Tensor:
 
 
 def _time(model, t):
-    t_tensor = torch.as_tensor(t, device=model.device, dtype=torch.float64).reshape(-1)
+    time_dev = model.time_embedding[0].weight.device
+    t_tensor = torch.as_tensor(t, device=time_dev, dtype=torch.float64).reshape(-1)
     half = model.config.freq_dim // 2
     freq = 10000 ** (-torch.arange(half, device=t_tensor.device, dtype=torch.float64) / half)
     angles = t_tensor[:, None] * freq
@@ -238,6 +242,8 @@ class MOSSCanonicalEditRenderer:
         e1_lora_path: str | Path | None = None,
         device: str = "cuda",
         local_files_only: bool = True,
+        offload_mode: str = "auto",
+        vram_limit_gib: float = 0.0,
     ):
         from diffusers import AutoencoderKLFlux2
 
@@ -246,27 +252,80 @@ class MOSSCanonicalEditRenderer:
         self.device = torch.device(device)
         self.official = _load_official_moss_module(self.moss_dir)
 
-        dev_map = {"": 0} if self.device.type == "cuda" else None
-        self.model = (
-            self.official.MOSSImageTransformer.from_pretrained(
-                self.moss_dir / "transformer",
-                torch_dtype=torch.bfloat16,
-                local_files_only=local_files_only,
-                device_map=dev_map,
-            )
-            .eval()
-            .requires_grad_(False)
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            dev_idx = self.device.index or 0
+            phys_gib, eff_gib = configure_vram_limit(vram_limit_gib, device_index=dev_idx)
+        else:
+            phys_gib, eff_gib = 0.0, 0.0
+
+        self.offload_plan: PaintbrushOffloadPlan = compute_paintbrush_offload_plan(
+            eff_gib,
+            requested_mode=offload_mode,
+            physical_vram_gib=phys_gib,
         )
-        self.vae = (
-            AutoencoderKLFlux2.from_pretrained(
-                self.moss_dir / "vae",
-                torch_dtype=torch.float32,
-                local_files_only=local_files_only,
-                device_map=dev_map,
+        self._offload_active = self.device.type == "cuda" and self.offload_plan.resolved_mode != "none"
+        self._n_gpu_layers = self.offload_plan.n_gpu_layers if self._offload_active else 42
+        self._stage_blocks: list[torch.nn.Module] = []
+        self._copy_stream = None
+
+        if self._offload_active:
+            # Load on CPU first so <=12 GiB / 8 GiB GPUs never OOM during the initial 10.2 GiB BF16 load.
+            self.model = (
+                self.official.MOSSImageTransformer.from_pretrained(
+                    self.moss_dir / "transformer",
+                    torch_dtype=torch.bfloat16,
+                    local_files_only=local_files_only,
+                    low_cpu_mem_usage=True,
+                )
+                .eval()
+                .requires_grad_(False)
             )
-            .eval()
-            .requires_grad_(False)
-        )
+            self._setup_layer_streaming()
+            self.vae = (
+                AutoencoderKLFlux2.from_pretrained(
+                    self.moss_dir / "vae",
+                    torch_dtype=torch.float32,
+                    local_files_only=local_files_only,
+                    low_cpu_mem_usage=True,
+                )
+                .eval()
+                .requires_grad_(False)
+            )
+            if self.offload_plan.use_vae_tiling:
+                if hasattr(self.vae, "enable_tiling"):
+                    self.vae.enable_tiling()
+                if hasattr(self.vae, "enable_slicing"):
+                    self.vae.enable_slicing()
+            print(
+                f"[MOSS-PAINTBRUSH] Low-VRAM offload active: mode={self.offload_plan.resolved_mode} "
+                f"(VRAM={eff_gib:.1f}/{phys_gib:.1f} GiB -> {self._n_gpu_layers} GPU + "
+                f"{self.offload_plan.n_cpu_layers} CPU-streamed layers, VAE offload={self.offload_plan.offload_vae}, "
+                f"VAE tiling={self.offload_plan.use_vae_tiling})",
+                flush=True,
+            )
+        else:
+            dev_map = {"": 0} if self.device.type == "cuda" else None
+            self.model = (
+                self.official.MOSSImageTransformer.from_pretrained(
+                    self.moss_dir / "transformer",
+                    torch_dtype=torch.bfloat16,
+                    local_files_only=local_files_only,
+                    device_map=dev_map,
+                )
+                .eval()
+                .requires_grad_(False)
+            )
+            self.vae = (
+                AutoencoderKLFlux2.from_pretrained(
+                    self.moss_dir / "vae",
+                    torch_dtype=torch.float32,
+                    local_files_only=local_files_only,
+                    device_map=dev_map,
+                )
+                .eval()
+                .requires_grad_(False)
+            )
+
         self.scheduler = self.official.MOSSImageScheduler.from_pretrained(
             self.moss_dir / "scheduler", local_files_only=local_files_only
         )
@@ -277,6 +336,98 @@ class MOSSCanonicalEditRenderer:
         self.adapter = "B0"
         self.last_reference: dict = {}
         self.last_run: dict = {}
+
+    def _setup_layer_streaming(self) -> None:
+        """Keep lightweight shared modules + first N layers on GPU; pin remaining layers in CPU RAM."""
+        shared_names = (
+            "video_embedder",
+            "text_embedder",
+            "rope",
+            "time_embedding",
+            "shared_block_modulation",
+            "final_norm_video",
+            "final_linear_video",
+            "video_head_modulation",
+        )
+        for name in shared_names:
+            sub = getattr(self.model, name, None)
+            if sub is not None:
+                sub.to(self.device)
+
+        total_layers = len(self.model.layers)
+        self._n_gpu_layers = max(0, min(self._n_gpu_layers, total_layers))
+        for i in range(self._n_gpu_layers):
+            self.model.layers[i].to(self.device)
+
+        # Keep CPU-resident layers in standard pageable RAM rather than page-locking 7+ GiB via cuMemHostAlloc,
+        # which frequently hits Windows WDDM pinned-memory limits on 16-32 GB host RAM systems.
+        # Allocate 2 reusable GPU staging blocks (~0.47 GiB total) for zero-fragmentation streaming.
+        if self._n_gpu_layers < total_layers:
+            self._stage_blocks = [
+                copy.deepcopy(self.model.layers[self._n_gpu_layers]).to(self.device),
+                copy.deepcopy(self.model.layers[self._n_gpu_layers]).to(self.device),
+            ]
+            self._copy_stream = torch.cuda.Stream(device=self.device)
+
+    @staticmethod
+    def _copy_block_async(dst: torch.nn.Module, src: torch.nn.Module) -> None:
+        for dp, sp in zip(dst.parameters(), src.parameters()):
+            dp.data.copy_(sp.data, non_blocking=sp.is_pinned())
+
+    def _iter_blocks(self, skip=()):
+        """Yield `(layer_idx, gpu_block)` for all non-skipped layers with overlapped double-buffered H2D prefetch."""
+        skip_set = set(skip)
+        total = len(self.model.layers)
+        if not self._offload_active or self._n_gpu_layers >= total:
+            for i, blk in enumerate(self.model.layers):
+                if i not in skip_set:
+                    yield i, blk
+            return
+
+        # 1. GPU-resident prefix (zero PCIe traffic)
+        for i in range(self._n_gpu_layers):
+            if i not in skip_set:
+                yield i, self.model.layers[i]
+
+        # 2. Pinned-CPU suffix streamed through 2 alternating GPU staging blocks
+        cpu_indices = [i for i in range(self._n_gpu_layers, total) if i not in skip_set]
+        if not cpu_indices:
+            return
+
+        compute_stream = torch.cuda.current_stream(self.device)
+        copy_stream = self._copy_stream
+        ready_ev = [torch.cuda.Event(), torch.cuda.Event()]
+        done_ev = [torch.cuda.Event(), torch.cuda.Event()]
+        has_done = [False, False]
+
+        with torch.cuda.stream(copy_stream):
+            self._copy_block_async(self._stage_blocks[0], self.model.layers[cpu_indices[0]])
+            ready_ev[0].record(copy_stream)
+
+        for pos, layer_idx in enumerate(cpu_indices):
+            slot = pos & 1
+            compute_stream.wait_event(ready_ev[slot])
+            if pos + 1 < len(cpu_indices):
+                nxt_slot = 1 - slot
+                with torch.cuda.stream(copy_stream):
+                    if has_done[nxt_slot]:
+                        copy_stream.wait_event(done_ev[nxt_slot])
+                    self._copy_block_async(self._stage_blocks[nxt_slot], self.model.layers[cpu_indices[pos + 1]])
+                    ready_ev[nxt_slot].record(copy_stream)
+            yield layer_idx, self._stage_blocks[slot]
+            done_ev[slot].record(compute_stream)
+            has_done[slot] = True
+
+    def _offload_receipt(self) -> dict:
+        return {
+            "mode": self.offload_plan.resolved_mode,
+            "physical_vram_gib": self.offload_plan.physical_vram_gib,
+            "effective_vram_gib": self.offload_plan.effective_vram_gib,
+            "gpu_layers": self._n_gpu_layers,
+            "cpu_streamed_layers": len(self.model.layers) - self._n_gpu_layers,
+            "vae_offload": self.offload_plan.offload_vae,
+            "vae_tiling": self.offload_plan.use_vae_tiling,
+        }
 
     def _target_names(self) -> list[str]:
         return [f"layers.{i}.proj.{p}" for i, b in enumerate(self.model.layers) for p in b.proj.keys()]
@@ -310,28 +461,47 @@ class MOSSCanonicalEditRenderer:
                 rgb = np.array(im.convert("RGB"), copy=True)
             if rgb.shape[0] % 16 or rgb.shape[1] % 16:
                 raise ValueError(f"Reference image dimensions must be multiples of 16: {p} ({rgb.shape[1]}x{rgb.shape[0]})")
-            x = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).to(self.device, torch.float32) / 127.5 - 1.0
-            z = self.vae.encode(x, return_dict=False)[0].mode()
-            b, c, h, w = z.shape
-            packed = z.reshape(b, c, h // 2, 2, w // 2, 2).permute(0, 1, 3, 5, 2, 4).reshape(b, 4 * c, h // 2, w // 2)
-            bn = self.vae.bn
-            z = (packed - bn.running_mean.view(1, -1, 1, 1)) / (
-                bn.running_var + self.vae.config.batch_norm_eps
-            ).sqrt().view(1, -1, 1, 1)
-            self._latent_bank[p] = z.cpu()
+            if self.offload_plan.offload_vae and self.device.type == "cuda":
+                torch.cuda.empty_cache()
+                self.vae.to(self.device)
+            try:
+                x = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).to(self.device, torch.float32) / 127.5 - 1.0
+                z = self.vae.encode(x, return_dict=False)[0].mode()
+                b, c, h, w = z.shape
+                packed = z.reshape(b, c, h // 2, 2, w // 2, 2).permute(0, 1, 3, 5, 2, 4).reshape(b, 4 * c, h // 2, w // 2)
+                bn = self.vae.bn
+                z = (packed - bn.running_mean.view(1, -1, 1, 1)) / (
+                    bn.running_var + self.vae.config.batch_norm_eps
+                ).sqrt().view(1, -1, 1, 1)
+                self._latent_bank[p] = z.cpu()
+            finally:
+                if self.offload_plan.offload_vae and self.device.type == "cuda":
+                    self.vae.to("cpu")
+                    torch.cuda.empty_cache()
         return self._latent_bank[p].to(self.device)
 
     @torch.inference_mode()
     def decode_image(self, latent: torch.Tensor) -> Image.Image:
-        bn = self.vae.bn
-        z = (
-            latent.float() * (bn.running_var + self.vae.config.batch_norm_eps).sqrt().view(1, -1, 1, 1)
-            + bn.running_mean.view(1, -1, 1, 1)
-        )
-        b, c, h, w = z.shape
-        z = z.reshape(b, c // 4, 2, 2, h, w).permute(0, 1, 4, 2, 5, 3).reshape(b, c // 4, h * 2, w * 2)
-        rgb = self.vae.decode(z, return_dict=False)[0].clamp(-1, 1)
-        return Image.fromarray(((rgb[0].permute(1, 2, 0) / 2 + 0.5) * 255).round().byte().cpu().numpy())
+        if self.offload_plan.offload_vae and self.device.type == "cuda":
+            torch.cuda.empty_cache()
+            self.vae.to(self.device)
+        try:
+            bn = self.vae.bn
+            z = (
+                latent.to(self.device, torch.float32)
+                * (bn.running_var + self.vae.config.batch_norm_eps).sqrt().view(1, -1, 1, 1)
+                + bn.running_mean.view(1, -1, 1, 1)
+            )
+            b, c, h, w = z.shape
+            z = z.reshape(b, c // 4, 2, 2, h, w).permute(0, 1, 4, 2, 5, 3).reshape(b, c // 4, h * 2, w * 2)
+            rgb = self.vae.decode(z, return_dict=False)[0].clamp(-1, 1)
+            img = Image.fromarray(((rgb[0].permute(1, 2, 0) / 2 + 0.5) * 255).round().byte().cpu().numpy())
+            del z, rgb
+            return img
+        finally:
+            if self.offload_plan.offload_vae and self.device.type == "cuda":
+                self.vae.to("cpu")
+                torch.cuda.empty_cache()
 
     def _context(self, condition) -> torch.Tensor:
         if isinstance(condition, dict):
@@ -355,15 +525,18 @@ class MOSSCanonicalEditRenderer:
         return self.model.text_embedder(context, rope[:, h * w :]), rope
 
     def predict(self, latent: torch.Tensor, t, context: torch.Tensor, cache=None, prepared=None, skip=()):
-        if cache is None:
+        if cache is None and not self._offload_active and prepared is None:
             return self.model(latent, t, context, skip_layers=skip).sample
-        txt, rope = prepared
+        if prepared is None:
+            txt, rope = self.prepare_text(latent, context, fmt="t2i")
+        else:
+            txt, rope = prepared
         h, w = latent.shape[-2:]
         mod, head = _time(self.model, t)
         x = torch.cat((_video(self.model, latent), txt), dim=1)
-        for i, blk in enumerate(self.model.layers):
-            if i not in skip:
-                x, _ = _block(self.official, blk, x, rope, mod, ref=cache[i])
+        for i, blk in self._iter_blocks(skip=skip):
+            ref_i = cache[i] if cache is not None else None
+            x, _ = _block(self.official, blk, x, rope, mod, ref=ref_i)
         return _head(self.model, x, head, h, w)
 
     @torch.inference_mode()
@@ -385,11 +558,14 @@ class MOSSCanonicalEditRenderer:
         spilled = 0
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
-            free = torch.cuda.mem_get_info()[0]
-            budget = max(0, free - int(2.0 * GIB) - x.numel() * x.element_size() * 7)
+            if self.offload_plan.spill_ref_kv:
+                budget = 0
+            else:
+                free = torch.cuda.mem_get_info()[0]
+                budget = max(0, free - int(2.0 * GIB) - x.numel() * x.element_size() * 7)
         else:
             budget = 1 << 60
-        for layer in self.model.layers:
+        for _, layer in self._iter_blocks():
             x, (k, v) = _block(self.official, layer, x, rope, mod, emit_ref=True)
             size = 2 * k.numel() * k.element_size()
             if budget < size:
@@ -492,8 +668,13 @@ class MOSSCanonicalEditRenderer:
             "feather_radius": int(feather_radius) if mask is not None else 0,
             "locked_steps": int(locked_steps),
             "peak_allocated_gib": peak_gib,
+            "offload": self._offload_receipt(),
         }
         del kv
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
-        return self.decode_image(z), lora_receipt
+        img = self.decode_image(z)
+        if self.device.type == "cuda":
+            self.last_run["peak_allocated_gib"] = round(torch.cuda.max_memory_allocated(self.device) / GIB, 3)
+            self.last_run["peak_reserved_gib"] = round(torch.cuda.max_memory_reserved(self.device) / GIB, 3)
+        return img, lora_receipt

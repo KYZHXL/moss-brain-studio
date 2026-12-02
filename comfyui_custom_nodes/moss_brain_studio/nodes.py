@@ -12,6 +12,7 @@ Nodes:
 """
 from __future__ import annotations
 
+import gc
 import json
 import math
 import os
@@ -282,11 +283,21 @@ class MOSSBrainDirector:
             "optional": {
                 "qwen_model_dir": ("STRING", {"default": _env("MOSS_BRAIN_QWEN_DIR", "Qwen/Qwen3.5-9B")}),
                 "director_lora_dir": ("STRING", {"default": _env("MOSS_BRAIN_DIRECTOR_LORA", "")}),
-                "brain_quant": (["none", "4bit", "8bit"], {"default": _env("MOSS_BRAIN_QUANT", "none") or "none"}),
+                "brain_quant": (["none", "auto", "4bit", "8bit"], {"default": _env("MOSS_BRAIN_QUANT", "none") or "none"}),
                 "ssh_host": ("STRING", {"default": _env("MOSS_BRAIN_SSH_HOST", "")}),
                 "ssh_key": ("STRING", {"default": _env("MOSS_BRAIN_SSH_KEY", "")}),
                 "remote_python": ("STRING", {"default": _env("MOSS_BRAIN_REMOTE_PYTHON", "python3")}),
                 "remote_work_dir": ("STRING", {"default": _env("MOSS_BRAIN_REMOTE_WORK_DIR", "~/moss-brain-studio-runs")}),
+                "vram_limit_gib": (
+                    "FLOAT",
+                    {
+                        "default": float(_env("MOSS_BRAIN_VRAM_LIMIT_GIB", "0") or 0.0),
+                        "min": 0.0,
+                        "max": 128.0,
+                        "step": 0.5,
+                        "tooltip": "0 = auto-detect GPU VRAM; set 8.0 to enforce strict 8 GiB low-VRAM budgeting.",
+                    },
+                ),
             },
         }
 
@@ -307,6 +318,7 @@ class MOSSBrainDirector:
         ssh_key: str = "",
         remote_python: str = "python3",
         remote_work_dir: str = "~/moss-brain-studio-runs",
+        vram_limit_gib: float = 0.0,
     ):
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
@@ -322,9 +334,15 @@ class MOSSBrainDirector:
                     cfg.qwen_model_dir = qwen_model_dir.strip()
                 if director_lora_dir.strip():
                     cfg.director_lora_dir = director_lora_dir.strip()
-                if brain_quant in ("none", "4bit", "8bit"):
+                if brain_quant in ("auto", "none", "4bit", "8bit"):
                     cfg.brain_quant = brain_quant  # type: ignore[assignment]
-                bundle = run_init_t2i(user_prompt, shot_id, tdir, cfg, skip_encode=True)
+                if float(vram_limit_gib) > 0.0:
+                    cfg.vram_limit_gib = float(vram_limit_gib)
+                try:
+                    bundle = run_init_t2i(user_prompt, shot_id, tdir, cfg, skip_encode=True)
+                finally:
+                    gc.collect()
+                    comfy.model_management.soft_empty_cache()
             else:
                 tag = f"comfy_dir_{int(time.time())}"
                 remote_dir = f"{remote_work_dir.rstrip('/')}/{tag}"
@@ -384,11 +402,21 @@ class MOSSBrainEditPlanner:
                 "identity_anchor_image": ("IMAGE",),
                 "qwen_model_dir": ("STRING", {"default": _env("MOSS_BRAIN_QWEN_DIR", "Qwen/Qwen3.5-9B")}),
                 "isnet_onnx_path": ("STRING", {"default": _env("MOSS_BRAIN_ISNET_ONNX", "")}),
-                "brain_quant": (["none", "4bit", "8bit"], {"default": _env("MOSS_BRAIN_QUANT", "none") or "none"}),
+                "brain_quant": (["none", "auto", "4bit", "8bit"], {"default": _env("MOSS_BRAIN_QUANT", "none") or "none"}),
                 "ssh_host": ("STRING", {"default": _env("MOSS_BRAIN_SSH_HOST", "")}),
                 "ssh_key": ("STRING", {"default": _env("MOSS_BRAIN_SSH_KEY", "")}),
                 "remote_python": ("STRING", {"default": _env("MOSS_BRAIN_REMOTE_PYTHON", "python3")}),
                 "remote_work_dir": ("STRING", {"default": _env("MOSS_BRAIN_REMOTE_WORK_DIR", "~/moss-brain-studio-runs")}),
+                "vram_limit_gib": (
+                    "FLOAT",
+                    {
+                        "default": float(_env("MOSS_BRAIN_VRAM_LIMIT_GIB", "0") or 0.0),
+                        "min": 0.0,
+                        "max": 128.0,
+                        "step": 0.5,
+                        "tooltip": "0 = auto-detect GPU VRAM; set 8.0 to enforce strict 8 GiB low-VRAM budgeting.",
+                    },
+                ),
             },
         }
 
@@ -421,6 +449,7 @@ class MOSSBrainEditPlanner:
         ssh_key: str = "",
         remote_python: str = "python3",
         remote_work_dir: str = "~/moss-brain-studio-runs",
+        vram_limit_gib: float = 0.0,
     ):
         src_pil = _comfy_image_to_pil(source_image)
         w_px, h_px = src_pil.size
@@ -457,8 +486,10 @@ class MOSSBrainEditPlanner:
                     cfg.qwen_model_dir = qwen_model_dir.strip()
                 if isnet_onnx_path.strip():
                     cfg.isnet_onnx_path = isnet_onnx_path.strip()
-                if brain_quant in ("none", "4bit", "8bit"):
+                if brain_quant in ("auto", "none", "4bit", "8bit"):
                     cfg.brain_quant = brain_quant  # type: ignore[assignment]
+                if float(vram_limit_gib) > 0.0:
+                    cfg.vram_limit_gib = float(vram_limit_gib)
 
                 req_obj = {
                     "turn_index": 1,
@@ -469,7 +500,11 @@ class MOSSBrainEditPlanner:
                     "authorized_identity_writes": auth_pairs,
                 }
                 out_dir = tdir / "out"
-                bundle = run_plan_turn(req_obj, out_dir, cfg, skip_encode=True)
+                try:
+                    bundle = run_plan_turn(req_obj, out_dir, cfg, skip_encode=True)
+                finally:
+                    gc.collect()
+                    comfy.model_management.soft_empty_cache()
                 if (out_dir / "isnet_alpha.npy").is_file():
                     isnet_alpha = np.load(out_dir / "isnet_alpha.npy")
                 if (out_dir / "grounding_overlay.png").is_file():
@@ -644,6 +679,16 @@ class MOSSBrainStudioBridge:
                     "STRING",
                     {"default": _env("MOSS_BRAIN_PYTHON", ""), "tooltip": "Leave empty to use ComfyUI's current Python executable."},
                 ),
+                "vram_limit_gib": (
+                    "FLOAT",
+                    {
+                        "default": float(_env("MOSS_BRAIN_VRAM_LIMIT_GIB", "0") or 0.0),
+                        "min": 0.0,
+                        "max": 128.0,
+                        "step": 0.5,
+                        "tooltip": "0 = auto-detect GPU VRAM; set 8.0 to enforce strict 8 GiB low-VRAM mode.",
+                    },
+                ),
             },
         }
 
@@ -665,6 +710,7 @@ class MOSSBrainStudioBridge:
         authorize_identity: str,
         config_yaml: str = "",
         python_executable: str = "",
+        vram_limit_gib: float = 0.0,
     ):
         comfy.model_management.unload_all_models()
         comfy.model_management.soft_empty_cache()
@@ -673,6 +719,8 @@ class MOSSBrainStudioBridge:
         cmd = [py_exe, "-m", "moss_brain.cli"]
         if config_yaml.strip():
             cmd += ["--config", config_yaml.strip()]
+        if float(vram_limit_gib) > 0.0:
+            cmd += ["--vram-limit-gib", str(float(vram_limit_gib))]
         cmd += [mode, "--session", session_dir, "--seed", str(seed), "--steps", str(steps), "--cfg", str(cfg)]
         if mode == "init-t2i":
             cmd += ["--prompt", prompt_or_request]

@@ -278,6 +278,10 @@ def _load_cfg_with_overrides(args) -> StudioConfig:
     cfg = StudioConfig.load(getattr(args, "config", None))
     if getattr(args, "mode", None):
         cfg.mode = args.mode
+    if getattr(args, "vram_limit_gib", None) is not None:
+        cfg.vram_limit_gib = float(args.vram_limit_gib)
+    if getattr(args, "paintbrush_offload", None):
+        cfg.paintbrush_offload = args.paintbrush_offload
     return cfg
 
 
@@ -349,6 +353,18 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="MOSS Brain Studio CLI (local single-GPU default + optional SSH offload)")
     ap.add_argument("--config", type=Path, default=None, help="Optional YAML config file (or MOSS_BRAIN_CONFIG)")
     ap.add_argument("--mode", choices=["local", "remote_ssh"], default=None, help="Override execution mode")
+    ap.add_argument(
+        "--vram-limit-gib",
+        type=float,
+        default=None,
+        help="Optional per-process VRAM ceiling in GiB (e.g. 8.0 for 8 GiB GPUs or strict low-VRAM capping)",
+    )
+    ap.add_argument(
+        "--paintbrush-offload",
+        choices=["auto", "none", "balanced", "sequential"],
+        default=None,
+        help="MOSS-Image Paintbrush offload mode (auto activates pinned-CPU layer streaming on <14 GiB GPUs)",
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_init = sub.add_parser("init", help="Initialize a session from an existing image + SceneState JSON")

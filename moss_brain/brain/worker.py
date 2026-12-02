@@ -30,6 +30,7 @@ from safetensors.torch import save_file
 from moss_brain.brain.isnet import run_isnet_cpu
 from moss_brain.brain.vision_utils import extract_boxes_0_1000, qwen35_vision_patches
 from moss_brain.config import StudioConfig
+from moss_brain.vram import compute_brain_gpu_cap_gib, configure_vram_limit, resolve_brain_quant
 from moss_brain.contracts import compiler_v2, director_prompt
 from moss_brain.contracts.edit_contracts_v3 import (
     TrustedEditContext,
@@ -71,12 +72,14 @@ def _input_device(model) -> torch.device:
 
 
 def _build_hf_load_kwargs(cfg: StudioConfig, *, allow_quant: bool = True) -> dict:
-    """Build single-GPU-safe `from_pretrained` kwargs.
+    """Build single-GPU-safe `from_pretrained` kwargs across 8 GiB / 12-16 GiB / 24 GiB+ GPUs.
 
-    - >=22 GiB VRAM (e.g. 24 GB 3090/4090/5090 or unified GPU): loads fully on GPU 0 in BF16.
-    - 12-16 GiB VRAM with `brain_quant='4bit'` or `'8bit'`: uses bitsandbytes NF4/INT8 (~6.5-10.5 GB VRAM).
-    - 12-16 GiB VRAM with `brain_quant='none'`: uses `device_map='auto'` + `max_memory` GPU+CPU offload
-      instead of crashing with CUDA OOM.
+    - >=22 GiB VRAM: loads fully on GPU 0 in BF16.
+    - 12-16 GiB VRAM with `brain_quant='4bit'` (or `'auto'` when bitsandbytes is installed):
+      loads Qwen3.5-9B NF4 (~6.5-7.5 GiB) fully on GPU 0.
+    - <=10 GiB VRAM (e.g. 8 GiB RTX 4060/3070/3060 Ti): NEVER forces `device_map={'': 0}` (even in 4bit),
+      because Qwen3.5-9B's vision tower + LM head + KV cache exceed 8 GiB on Windows; uses `device_map='auto'`
+      with a conservative GPU weight cap (~4.8-5.4 GiB) + CPU RAM spill for overflow layers.
     """
     kwargs: dict = {
         "local_files_only": cfg.local_files_only,
@@ -86,14 +89,17 @@ def _build_hf_load_kwargs(cfg: StudioConfig, *, allow_quant: bool = True) -> dic
         kwargs["dtype"] = torch.bfloat16
         return kwargs
 
-    if allow_quant and cfg.brain_quant in ("4bit", "8bit"):
+    phys_gib, eff_gib = configure_vram_limit(cfg.vram_limit_gib, device_index=0)
+    resolved_quant = resolve_brain_quant(cfg.brain_quant, eff_gib) if allow_quant else "none"
+
+    if allow_quant and resolved_quant in ("4bit", "8bit"):
         try:
             from transformers import BitsAndBytesConfig
         except Exception as exc:
             raise RuntimeError(
-                f"brain_quant={cfg.brain_quant!r} requires `bitsandbytes` (`pip install bitsandbytes`)."
+                f"brain_quant={resolved_quant!r} requires `bitsandbytes` (`pip install bitsandbytes`)."
             ) from exc
-        if cfg.brain_quant == "4bit":
+        if resolved_quant == "4bit":
             kwargs["quantization_config"] = BitsAndBytesConfig(
                 load_in_4bit=True,
                 bnb_4bit_quant_type="nf4",
@@ -101,21 +107,35 @@ def _build_hf_load_kwargs(cfg: StudioConfig, *, allow_quant: bool = True) -> dic
                 bnb_4bit_compute_dtype=torch.bfloat16,
             )
         else:
-            kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
-        kwargs["device_map"] = {"": 0}
+            kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_8bit=True,
+                llm_int8_enable_fp32_cpu_offload=eff_gib < 13.0,
+            )
+
+        if eff_gib >= 11.5:
+            kwargs["device_map"] = {"": 0}
+        else:
+            gpu_cap = compute_brain_gpu_cap_gib(eff_gib, cfg.vram_headroom_gib, quant=resolved_quant)
+            kwargs["device_map"] = "auto"
+            kwargs["max_memory"] = {0: f"{gpu_cap:.2f}GiB", "cpu": "64GiB"}
+            print(
+                f"[MOSS-BRAIN] 8GB-safe {resolved_quant} hybrid offload active "
+                f"(VRAM={eff_gib:.1f}/{phys_gib:.1f} GiB -> GPU cap {gpu_cap:.2f} GiB + CPU spill).",
+                flush=True,
+            )
         return kwargs
 
     kwargs["dtype"] = torch.bfloat16
-    total_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-    if total_gib >= 22.0:
+    if eff_gib >= 22.0:
         kwargs["device_map"] = {"": 0}
     else:
-        gpu_cap = max(4, int(total_gib - max(1.5, float(cfg.vram_headroom_gib))))
+        gpu_cap = compute_brain_gpu_cap_gib(eff_gib, cfg.vram_headroom_gib, quant="none")
         kwargs["device_map"] = "auto"
-        kwargs["max_memory"] = {0: f"{gpu_cap}GiB", "cpu": "64GiB"}
+        kwargs["max_memory"] = {0: f"{gpu_cap:.2f}GiB", "cpu": "64GiB"}
         print(
-            f"[MOSS-BRAIN] Single-GPU auto-offload active ({total_gib:.1f} GiB VRAM -> cap {gpu_cap} GiB + CPU). "
-            f"Tip: set `brain_quant: 4bit` with bitsandbytes to fit Qwen3.5-9B in ~6.5 GiB VRAM.",
+            f"[MOSS-BRAIN] Single-GPU auto-offload active "
+            f"(VRAM={eff_gib:.1f}/{phys_gib:.1f} GiB -> GPU cap {gpu_cap:.2f} GiB + CPU). "
+            f"Tip: set `brain_quant: 4bit` (with bitsandbytes + peft) to keep more layers on GPU.",
             flush=True,
         )
     return kwargs
@@ -161,6 +181,11 @@ def _attach_director_lora(base, lora_path: Path):
                 w = sub.weight
                 if w.device.type == "meta":
                     raise RuntimeError(f"Cannot merge LoRA onto meta tensor {mod_path}; install `peft` for offloaded LoRA.")
+                if w.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+                    raise RuntimeError(
+                        f"Cannot pure-PyTorch merge LoRA onto quantized tensor {mod_path} ({w.dtype}); "
+                        f"install `peft` (`pip install peft`) when using 4bit/8bit quantization."
+                    )
                 a = f.get_tensor(ab["A"]).to(device=w.device, dtype=torch.float32)
                 b = f.get_tensor(ab["B"]).to(device=w.device, dtype=torch.float32)
                 with torch.no_grad():
@@ -476,6 +501,7 @@ def run_plan_turn(req: dict, out_dir: Path, cfg: StudioConfig, skip_encode: bool
 
     # Stage 2: Dedicated native grounding for spatial routes
     if plan.route_hint in ("in_place_local", "erase_or_replace", "cross_shot_keep_head"):
+        _release_gpu()
         qtext = build_stage2_grounding_query_v3(plan, state)
         g_prompt = (
             "<|vision_start|><|image_pad|><|vision_end|>\n"
